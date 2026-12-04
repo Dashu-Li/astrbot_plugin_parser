@@ -49,6 +49,7 @@ class VideoDownloadRepairTests(unittest.IsolatedAsyncioTestCase):
         self.parser.login = SimpleNamespace(_credential=None)
         self.parser.downloader = SimpleNamespace(
             streamd=AsyncMock(),
+            bili_cache_lock=Mock(side_effect=lambda *args, **kwargs: asyncio.Lock()),
             download_img=Mock(return_value=self.cache / "image.png"),
         )
         self.video = SimpleNamespace(
@@ -72,7 +73,10 @@ class VideoDownloadRepairTests(unittest.IsolatedAsyncioTestCase):
             return paths[url]
 
         self.parser.downloader.streamd.side_effect = download
-        with patch.object(candidates, "merge_av", AsyncMock()) as merge:
+        async def merge_video(v_path, a_path, output_path):
+            output_path.write_bytes(b"complete merged media")
+
+        with patch.object(candidates, "merge_av", AsyncMock(side_effect=merge_video)) as merge:
             result = await self.parser.parse_video(bvid=BVID)
             self.assertEqual(len(result.contents), 1)
             self.assertIsInstance(result.contents[0], VideoContent)
@@ -81,9 +85,12 @@ class VideoDownloadRepairTests(unittest.IsolatedAsyncioTestCase):
             output = await asyncio.wait_for(result.contents[0].get_path(), timeout=2)
 
         self.assertEqual(output, self.cache / f"{BVID}-1.mp4")
-        merge.assert_awaited_once_with(
-            v_path=paths[BACKUP], a_path=paths[AUDIO], output_path=output
-        )
+        merge.assert_awaited_once()
+        arguments = merge.await_args.kwargs
+        self.assertEqual(arguments["v_path"], paths[BACKUP])
+        self.assertEqual(arguments["a_path"], paths[AUDIO])
+        self.assertEqual(arguments["output_path"].parent.parent, output.parent)
+        self.assertEqual(output.read_bytes(), b"complete merged media")
         calls = self.parser.downloader.streamd.call_args_list
         self.assertEqual([call.args[0] for call in calls].count(PRIMARY), 1)
         self.assertEqual([call.args[0] for call in calls].count(BACKUP), 1)

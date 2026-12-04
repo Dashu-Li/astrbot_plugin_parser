@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from astrbot_plugin_parser.core.exception import (
     DownloadException,
@@ -159,8 +159,14 @@ class CandidateSelectionTests(unittest.TestCase):
 
 class CandidateDownloadTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.path = Path("/tmp/offline-bili-media")
-        self.downloader = SimpleNamespace(streamd=AsyncMock(return_value=self.path))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.cache = Path(temporary.name)
+        self.path = self.cache / "offline-bili-media"
+        self.downloader = SimpleNamespace(
+            streamd=AsyncMock(return_value=self.path),
+            bili_cache_lock=Mock(side_effect=lambda *args, **kwargs: asyncio.Lock()),
+        )
         self.headers = {"Referer": "https://www.bilibili.com/"}
 
     async def test_first_success_does_not_contact_backup(self):
@@ -237,8 +243,12 @@ class CandidateDownloadTests(unittest.IsolatedAsyncioTestCase):
             return paths[url]
 
         self.downloader.streamd.side_effect = download
-        output = Path("/tmp/merged.mp4")
-        with patch.object(module, "merge_av", AsyncMock()) as merge:
+        output = self.cache / "merged.mp4"
+
+        async def merge_video(v_path, a_path, output_path):
+            output_path.write_bytes(b"complete merged media")
+
+        with patch.object(module, "merge_av", AsyncMock(side_effect=merge_video)) as merge:
             result = await module.download_av_candidates(
                 self.downloader,
                 (PRIMARY, BACKUP),
@@ -248,9 +258,12 @@ class CandidateDownloadTests(unittest.IsolatedAsyncioTestCase):
                 proxy=None,
             )
         self.assertEqual(result, output)
-        merge.assert_awaited_once_with(
-            v_path=paths[BACKUP], a_path=paths[AUDIO], output_path=output
-        )
+        merge.assert_awaited_once()
+        arguments = merge.await_args.kwargs
+        self.assertEqual(arguments["v_path"], paths[BACKUP])
+        self.assertEqual(arguments["a_path"], paths[AUDIO])
+        self.assertEqual(arguments["output_path"].parent.parent, output.parent)
+        self.assertEqual(output.read_bytes(), b"complete merged media")
 
     async def test_failed_video_cancels_audio_download(self):
         audio_started = asyncio.Event()
@@ -273,31 +286,30 @@ class CandidateDownloadTests(unittest.IsolatedAsyncioTestCase):
                 self.downloader,
                 (PRIMARY,),
                 (AUDIO,),
-                output_path=Path("/tmp/merged.mp4"),
+                output_path=self.cache / "merged.mp4",
                 headers=self.headers,
                 proxy=None,
             )
         self.assertTrue(audio_cancelled.is_set())
 
     async def test_merge_failure_removes_partial_output(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / "partial.mp4"
+        output = self.cache / "partial.mp4"
 
-            async def failed_merge(**kwargs):
-                output.write_bytes(b"incomplete")
-                raise RuntimeError("synthetic ffmpeg failure")
+        async def failed_merge(v_path, a_path, output_path):
+            output_path.write_bytes(b"incomplete")
+            raise RuntimeError("synthetic ffmpeg failure")
 
-            with patch.object(module, "merge_av", failed_merge):
-                with self.assertRaises(RuntimeError):
-                    await module.download_av_candidates(
-                        self.downloader,
-                        (PRIMARY,),
-                        (AUDIO,),
-                        output_path=output,
-                        headers=self.headers,
-                        proxy=None,
-                    )
-            self.assertFalse(output.exists())
+        with patch.object(module, "merge_av", failed_merge):
+            with self.assertRaises(RuntimeError):
+                await module.download_av_candidates(
+                    self.downloader,
+                    (PRIMARY,),
+                    (AUDIO,),
+                    output_path=output,
+                    headers=self.headers,
+                    proxy=None,
+                )
+        self.assertFalse(list(self.cache.iterdir()))
 
 
 class ParserExtractionTests(unittest.IsolatedAsyncioTestCase):

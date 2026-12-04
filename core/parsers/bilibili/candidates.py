@@ -3,13 +3,14 @@
 import asyncio
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from astrbot.api import logger
 
 from ...exception import DownloadException, DownloadLimitException
-from ...utils import generate_file_name, merge_av, safe_unlink
+from ...utils import generate_file_name, merge_av
 
 if TYPE_CHECKING:
     from ...download import Downloader
@@ -127,7 +128,13 @@ async def download_candidates(
     for index, url in enumerate(candidates):
         try:
             return await downloader.streamd(
-                url, file_name=file_name, headers=headers, proxy=proxy, retry_times=0
+                url,
+                file_name=file_name,
+                headers=headers,
+                proxy=proxy,
+                retry_times=0,
+                bili_cdn=True,
+                fallback_available=index + 1 < len(candidates),
             )
         except DownloadLimitException:
             raise
@@ -151,24 +158,27 @@ async def download_av_candidates(
     headers: dict[str, str],
     proxy: str | None,
 ) -> Path:
-    tasks = [
-        asyncio.create_task(
-            download_candidates(
-                downloader, urls, headers=headers, proxy=proxy, default_suffix=suffix
+    async with downloader.bili_cache_lock(output_path, merged=True):
+        if output_path.is_file():
+            return output_path
+        tasks = [
+            asyncio.create_task(
+                download_candidates(
+                    downloader, urls, headers=headers, proxy=proxy, default_suffix=suffix
+                )
             )
-        )
-        for urls, suffix in ((video_urls, ".mp4"), (audio_urls, ".mp3"))
-    ]
-    try:
-        video_path, audio_path = await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-    try:
-        await merge_av(v_path=video_path, a_path=audio_path, output_path=output_path)
-    except BaseException:
-        await safe_unlink(output_path)
-        raise
+            for urls, suffix in ((video_urls, ".mp4"), (audio_urls, ".mp3"))
+        ]
+        try:
+            video_path, audio_path = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        # Keep the final cache path invisible until ffmpeg finishes writing.
+        with TemporaryDirectory(prefix=".bili-merge-", dir=output_path.parent) as staging:
+            merged = Path(staging) / output_path.name
+            await merge_av(v_path=video_path, a_path=audio_path, output_path=merged)
+            merged.replace(output_path)
     return output_path
