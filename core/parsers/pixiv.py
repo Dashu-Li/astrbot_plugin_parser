@@ -11,6 +11,8 @@ from typing import Any, ClassVar
 import httpx
 from PIL import Image, ImageFilter
 
+from astrbot.api import logger
+
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
 from ..cookie import CookieJar
@@ -24,7 +26,7 @@ from ..data import (
     SendGroup,
 )
 from ..download import Downloader
-from ..exception import ParseException
+from ..exception import DownloadException, DownloadLimitException, ParseException
 from .base import BaseParser, handle
 
 PIXIV_BASE = "https://www.pixiv.net"
@@ -429,9 +431,16 @@ class PixivParser(BaseParser):
         """下载封面图，blur 时模糊处理"""
         if not cover_url:
             return []
-        cover_path = await self.downloader.download_img(
-            cover_url, headers=PIXIV_IMG_HEADERS, proxy=self.proxy
-        )
+        try:
+            cover_path = await self.downloader.download_img(
+                cover_url, headers=PIXIV_IMG_HEADERS, proxy=self.proxy
+            )
+        except DownloadLimitException:
+            raise
+        except DownloadException as exc:
+            # The card can omit its preview. Original media use separate send groups.
+            logger.warning(f"Pixiv 封面下载失败（{type(exc).__name__}），继续解析正文")
+            return []
         if blur:
             cover_path = PixivHelper.blur(cover_path, radius=5)
         return [ImageContent(cover_path)]
