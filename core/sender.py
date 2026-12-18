@@ -356,10 +356,15 @@ class MessageSender:
     ) -> DeliveryReport:
         report = DeliveryReport()
         try:
+            force_merge = group.force_merge
+            if group.merge_only_in_qq_group and not (
+                event.get_platform_name() == "aiocqhttp" and event.get_group_id()
+            ):
+                force_merge = False
             plan = self._build_send_plan(
                 result,
                 group.contents,
-                force_merge_override=group.force_merge,
+                force_merge_override=force_merge,
                 render_card_override=group.render_card,
             )
             report.include(await self._send_preview_card(event, result, plan))

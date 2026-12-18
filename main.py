@@ -278,8 +278,13 @@ class ParserPlugin(Star):
             url(string): 待解析的视频或图文等媒体链接
         """
         try:
-            await self.parse_and_send(event, url)
+            result = await self.parse_url(url)
+            report = await self.sender.send_parse_result(event, result)
+            if report.status == "partial":
+                return "解析成功，但部分内容未能发送。"
+            if report.status != "sent":
+                return "解析成功，但内容未能发送。"
             return "链接解析成功并已发送"
         except Exception as e:
-            logger.error(f"[LLM Tool] 解析链接失败: {url}, error: {e}")
-            return f"解析链接失败: {e}"
+            logger.error(f"[LLM Tool] 解析链接失败: {type(e).__name__}")
+            return "解析链接失败，请检查链接或稍后再试。"

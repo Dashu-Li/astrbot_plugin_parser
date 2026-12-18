@@ -69,6 +69,45 @@ class SenderDeliveryTests(unittest.IsolatedAsyncioTestCase):
         future.set_exception(error)
         return media_type(future)
 
+    async def test_pixiv_uses_the_threshold_only_for_qq_group_albums(self):
+        from astrbot_plugin_parser.core.parsers.pixiv import PixivParser
+
+        parser = object.__new__(PixivParser)
+        parser.cfg = self.config
+        parser.mycfg = SimpleNamespace(use_proxy=False)
+        parser._get_author = AsyncMock(return_value=None)
+        parser._download_cover = AsyncMock(return_value=[])
+        parser.downloader = SimpleNamespace(download_img=lambda url, **kw: Path(url))
+        for count, threshold, platform, group, merged in (
+            (1, 1, "aiocqhttp", "group", False),
+            (2, 3, "aiocqhttp", "group", False),
+            (2, 2, "aiocqhttp", "group", True),
+            (21, 2, "aiocqhttp", "group", True),
+            (2, 2, "aiocqhttp", "", False),
+            (2, 2, "telegram", "group", False),
+        ):
+            with self.subTest(count=count, threshold=threshold, platform=platform, group=group):
+                self.config.forward_threshold = threshold
+                event = FakeEvent()
+                event.get_group_id = lambda group=group: group
+                event.get_platform_name = lambda platform=platform: platform
+                pages = [{"urls": {"original": f"/fixture/{n}.jpg"}} for n in range(count)]
+                parser.api = SimpleNamespace(get_pages=AsyncMock(return_value=pages))
+                result = await parser._handle_illust("fixture", {"pageCount": count})
+                report = await self.sender.send_parse_result(event, result)
+                self.assertEqual(report.status, "sent")
+                self.assertEqual(len(event.delivered), 2)
+                self.assertIsInstance(event.delivered[0][0], Image)
+                images = event.delivered[1]
+                if merged:
+                    self.assertEqual(len(images), 1)
+                    self.assertIsInstance(images[0], Nodes)
+                    images = [node.content[0] for node in images[0].nodes]
+                self.assertEqual(len(images), count)
+                self.assertTrue(all(isinstance(image, Image) for image in images))
+                self.assertEqual([Path(image.file).name for image in images],
+                                 [f"{n}.jpg" for n in range(count)])
+
     async def test_text_delivery_has_a_truthy_complete_receipt(self):
         event = FakeEvent()
         report = await self.sender.send_parse_result(event, self.result(TextContent("fixture text")))
@@ -263,6 +302,33 @@ class RenderFailureLogTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PublicSendContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_only_claims_success_for_a_complete_delivery(self):
+        from astrbot_plugin_parser.main import ParserPlugin
+
+        for report, expected in (
+            (DeliveryReport(sent_count=1), "链接解析成功并已发送"),
+            (DeliveryReport(sent_count=1, failed_count=1), "部分"),
+            (DeliveryReport(failed_count=1), "未能发送"),
+            (DeliveryReport(), "未能发送"),
+        ):
+            with self.subTest(status=report.status):
+                plugin = object.__new__(ParserPlugin)
+                plugin.parse_url = AsyncMock(return_value=object())
+                plugin.sender = SimpleNamespace(send_parse_result=AsyncMock(return_value=report))
+                message = await plugin.llm_parse_media_url(object(), "https://example.invalid/media")
+                self.assertIn(expected, message)
+                plugin.sender.send_parse_result.assert_awaited_once()
+
+    async def test_tool_does_not_echo_failed_urls_or_exception_details(self):
+        from astrbot_plugin_parser import main
+
+        plugin = object.__new__(main.ParserPlugin)
+        plugin.parse_url = AsyncMock(side_effect=ValueError(PRIVATE_ERROR))
+        with patch.object(main.logger, "error") as log:
+            result = await plugin.llm_parse_media_url(object(), PRIVATE_ERROR)
+        self.assertIn("失败", result)
+        self.assertNotIn(PRIVATE_MARKER, result + str(log.call_args_list))
+
     async def test_public_send_returns_real_bool_for_delivery_reports(self):
         from astrbot_plugin_parser.main import ParserPlugin
 
