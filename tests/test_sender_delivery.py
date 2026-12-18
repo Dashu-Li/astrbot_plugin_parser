@@ -77,7 +77,7 @@ class SenderDeliveryTests(unittest.IsolatedAsyncioTestCase):
         parser.mycfg = SimpleNamespace(use_proxy=False)
         parser._get_author = AsyncMock(return_value=None)
         parser._download_cover = AsyncMock(return_value=[])
-        parser.downloader = SimpleNamespace(download_img=lambda url, **kw: Path(url))
+        parser.downloader = SimpleNamespace(download_img=lambda url, **kw: Path("/fixture") / Path(url).name)
         for count, threshold, platform, group, merged in (
             (1, 1, "aiocqhttp", "group", False),
             (2, 3, "aiocqhttp", "group", False),
@@ -91,7 +91,7 @@ class SenderDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 event = FakeEvent()
                 event.get_group_id = lambda group=group: group
                 event.get_platform_name = lambda platform=platform: platform
-                pages = [{"urls": {"original": f"/fixture/{n}.jpg"}} for n in range(count)]
+                pages = [{"urls": {"original": f"https://images.example.invalid/{n}.jpg"}} for n in range(count)]
                 parser.api = SimpleNamespace(get_pages=AsyncMock(return_value=pages))
                 result = await parser._handle_illust("fixture", {"pageCount": count})
                 report = await self.sender.send_parse_result(event, result)
